@@ -192,6 +192,7 @@ font-size:16px}
 .stage{flex:1;position:relative;background:#000;display:flex;align-items:center;
 justify-content:center;overflow:hidden;min-height:0}
 #v{max-width:100%;max-height:100%;display:block;transition:opacity .25s}
+#cv{width:100%;height:100%;object-fit:contain}
 .loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
 font-size:13px;color:var(--dim);background:#000}
 .loading.hide{display:none}
@@ -227,7 +228,8 @@ font-size:13px;font-weight:600}
     <div class="pmeta" id="pmeta"></div>
   </div>
   <div class="stage" id="stage">
-    <img id="v" alt="live">
+    <img id="v" alt="live" style="display:none">
+    <canvas id="cv" style="max-width:100%;max-height:100%;display:block;background:#000"></canvas>
     <div class="dm" id="dm"></div>
     <div class="loading" id="ld">正在连接主播…</div>
     <button class="mini" id="fs">全屏</button>
@@ -242,7 +244,8 @@ var grid=document.getElementById('grid'),listEl=document.getElementById('list'),
     v=document.getElementById('v'),ld=document.getElementById('ld'),stage=document.getElementById('stage'),
     ptitle=document.getElementById('ptitle'),pmeta=document.getElementById('pmeta'),ptip=document.getElementById('ptip'),
     q=document.getElementById('q');
-var rooms=[],timer=null,room='',retry=0,last=-1,stall=0,tick=null,frameTimer=null,frameLoaded=0;
+var rooms=[],timer=null,room='',retry=0,last=-1,stall=0,tick=null,pumpToken=0,frameLoaded=0;
+var cv=document.getElementById('cv'),ctx=cv.getContext('2d');
 var dmBox=document.getElementById('dm'),dtxt=document.getElementById('dtxt'),
     dsend=document.getElementById('dsend'),dmLast=0,dmTimer=null,dmReady=0;
 
@@ -326,34 +329,52 @@ function openRoom(r){
   head.style.display='none';listEl.style.display='none';player.className='player on';
   ptitle.textContent='房间 '+r; pmeta.textContent=''; ptip.textContent='房间 '+r;
   applyTitle(r);
-  v.src='/frame/'+r+'?t='+Date.now(); if(!frameTimer)frameTimer=setInterval(nextFrame,160); ld.className='loading'; ld.textContent='正在连接主播…'; v.style.opacity=.3;
+  pumpToken++; startPump(); ld.className='loading'; ld.textContent='正在连接主播…';
   if(timer)clearInterval(timer);
   timer=setInterval(function(){
     fetch('/health?room='+encodeURIComponent(room),{cache:'no-store'}).then(function(x){return x.json()})
       .then(function(j){
         pmeta.textContent=j.viewers+' 人在看';
-        if(v.naturalWidth>0&&ld.className.indexOf('hide')<0){ld.className='loading hide';v.style.opacity=1;retry=0}
-        if(j.v!==last){last=j.v;stall=0;if(ld.className.indexOf('hide')<0&&retry>0){v.src='/stream/'+room+'?r='+(++retry)}}
+        if(frameLoaded>0&&ld.className.indexOf('hide')<0){ld.className='loading hide'}
+        if(j.v!==last){last=j.v;stall=0}
         else{
-          if(j.v===0){stall=0;ld.className='loading';ld.textContent='主播还没把画面推上来…';v.style.opacity=.2}
+          if(j.v===0){stall=0;showMsg('主播还没把画面推上来…')}
           else{stall++;if(stall>=4){stall=0;reconnect('主播暂时没画面（可能锁屏或切后台了），正在等待…')}}
         }
       }).catch(function(){reconnect('网络不稳定，正在重连…')});
   },2500);
   if(location.hash!=='#'+r)history.replaceState(null,'','#/'+r);
 }
-function nextFrame(){
-  if(!room) return;
-  v.src='/frame/'+room+'?t='+Date.now();
+function startPump(){
+  var my=++pumpToken;
+  (function step(){
+    if(my!==pumpToken||!room) return;
+    fetch('/frame/'+room+'?t='+Date.now(),{cache:'no-store'}).then(function(r){
+      if(r.status!==200) throw new Error('no frame');
+      return r.blob();
+    }).then(function(bl){
+      return createImageBitmap(bl);
+    }).then(function(bm){
+      if(my!==pumpToken) return;
+      if(cv.width!==bm.width||cv.height!==bm.height){cv.width=bm.width;cv.height=bm.height}
+      ctx.drawImage(bm,0,0);
+      if(bm.close)bm.close();
+      frameLoaded++;
+      if(ld.className.indexOf('hide')<0){ld.className='loading hide'}
+      stall=0;retry=0;
+      setTimeout(step,110);
+    }).catch(function(e){
+      if(my!==pumpToken) return;
+      if(frameLoaded===0){ld.className='loading';ld.textContent='正在连接主播…'}
+      setTimeout(step,500);
+    });
+  })();
 }
-function reconnect(msg){ld.className='loading';ld.textContent=msg;v.style.opacity=.3;
-  setTimeout(function(){if(room)nextFrame()},600)}
-v.onload=function(){frameLoaded++;ld.className='loading hide';v.style.opacity=1;retry=0};
-v.onerror=function(){if(room){stall++;if(stall>=3){stall=0;reconnect('连接断开，正在重连…')}}};
+function reconnect(msg){ld.className='loading';ld.textContent=msg;startPump()}
+function showMsg(m){ld.className='loading';ld.textContent=m}
 
 function closeRoom(){
-  room='';if(timer)clearInterval(timer);if(dmTimer)clearInterval(dmTimer);
-  if(frameTimer){clearInterval(frameTimer);frameTimer=null}
+  room='';pumpToken++;if(timer)clearInterval(timer);if(dmTimer)clearInterval(dmTimer);
   if(dmBox)dmBox.innerHTML='';dmLast=0;dmReady=0;
   player.className='player';head.style.display='';listEl.style.display='';
   v.removeAttribute('src');history.replaceState(null,'','#/');
