@@ -39,6 +39,8 @@ class Room(object):
         self.dms = []          # [{seq, text, t}]，只留最近 60 条
         self.dm_seq = 0
         self.last_dm_at = 0.0
+        self.seen = {}         # ip -> 最后取帧时间，用来算"多少人在看"
+
 
     def push(self, jpeg, title=None, src=None):
         with self.cond:
@@ -51,6 +53,14 @@ class Room(object):
             if src in ("camera", "screen"):
                 self.src = src
             self.cond.notify_all()
+
+    def touch_viewer(self, ip):
+        now = time.time()
+        with self.cond:
+            self.seen[ip] = now
+            for k in [k for k, t in self.seen.items() if now - t > 8]:
+                self.seen.pop(k, None)
+            self.viewers = len(self.seen)
 
     def wait_frame(self, last, timeout=2.0):
         with self.cond:
@@ -232,7 +242,7 @@ var grid=document.getElementById('grid'),listEl=document.getElementById('list'),
     v=document.getElementById('v'),ld=document.getElementById('ld'),stage=document.getElementById('stage'),
     ptitle=document.getElementById('ptitle'),pmeta=document.getElementById('pmeta'),ptip=document.getElementById('ptip'),
     q=document.getElementById('q');
-var rooms=[],timer=null,room='',retry=0,last=-1,stall=0,tick=null;
+var rooms=[],timer=null,room='',retry=0,last=-1,stall=0,tick=null,frameTimer=null,frameLoaded=0;
 var dmBox=document.getElementById('dm'),dtxt=document.getElementById('dtxt'),
     dsend=document.getElementById('dsend'),dmLast=0,dmTimer=null,dmReady=0;
 
@@ -316,7 +326,7 @@ function openRoom(r){
   head.style.display='none';listEl.style.display='none';player.className='player on';
   ptitle.textContent='房间 '+r; pmeta.textContent=''; ptip.textContent='房间 '+r;
   applyTitle(r);
-  v.src='/stream/'+r+'?r=0'; ld.className='loading'; ld.textContent='正在连接主播…'; v.style.opacity=.3;
+  v.src='/frame/'+r+'?t='+Date.now(); if(!frameTimer)frameTimer=setInterval(nextFrame,160); ld.className='loading'; ld.textContent='正在连接主播…'; v.style.opacity=.3;
   if(timer)clearInterval(timer);
   timer=setInterval(function(){
     fetch('/health?room='+encodeURIComponent(room),{cache:'no-store'}).then(function(x){return x.json()})
@@ -332,13 +342,18 @@ function openRoom(r){
   },2500);
   if(location.hash!=='#'+r)history.replaceState(null,'','#/'+r);
 }
+function nextFrame(){
+  if(!room) return;
+  v.src='/frame/'+room+'?t='+Date.now();
+}
 function reconnect(msg){ld.className='loading';ld.textContent=msg;v.style.opacity=.3;
-  setTimeout(function(){v.src='/stream/'+room+'?r='+(++retry)},600)}
-v.onload=function(){ld.className='loading hide';v.style.opacity=1;retry=0};
-v.onerror=function(){if(room)reconnect('连接断开，正在重连…')};
+  setTimeout(function(){if(room)nextFrame()},600)}
+v.onload=function(){frameLoaded++;ld.className='loading hide';v.style.opacity=1;retry=0};
+v.onerror=function(){if(room){stall++;if(stall>=3){stall=0;reconnect('连接断开，正在重连…')}}};
 
 function closeRoom(){
   room='';if(timer)clearInterval(timer);if(dmTimer)clearInterval(dmTimer);
+  if(frameTimer){clearInterval(frameTimer);frameTimer=null}
   if(dmBox)dmBox.innerHTML='';dmLast=0;dmReady=0;
   player.className='player';head.style.display='';listEl.style.display='';
   v.removeAttribute('src');history.replaceState(null,'','#/');
@@ -416,6 +431,20 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.startswith("/w/"):
             self.send_body(200, SHELL)
+            return
+
+        if path.startswith("/frame/"):
+            name = unquote(path[7:]).strip().upper()
+            room = None
+            with ROOMS_LOCK:
+                room = ROOMS.get(name)
+            if room is None or room.frame is None:
+                self.send_body(204, b"", "image/jpeg")
+                return
+            ip = self.client_address[0] if self.client_address else "?"
+            room.touch_viewer(ip)
+            self.send_body(200, room.frame, "image/jpeg",
+                           {"Pragma": "no-cache", "X-Room-Version": str(room.version)})
             return
 
         if path.startswith("/stream/"):
