@@ -36,6 +36,9 @@ class Room(object):
         self.src = "camera"
         self.viewers = 0
         self.total = 0
+        self.dms = []          # [{seq, text, t}]，只留最近 60 条
+        self.dm_seq = 0
+        self.last_dm_at = 0.0
 
     def push(self, jpeg, title=None, src=None):
         with self.cond:
@@ -66,6 +69,26 @@ class Room(object):
                 "live": (time.time() - self.updated) < ROOM_TTL,
                 "age": int(time.time() - self.started),
             }
+
+    # ---------------- 弹幕 ----------------
+    def add_dm(self, text):
+        now = time.time()
+        with self.cond:
+            # 每 1.2 秒最多一条，防止刷屏
+            if now - self.last_dm_at < 1.2:
+                return None
+            self.last_dm_at = now
+            self.dm_seq += 1
+            item = {"seq": self.dm_seq, "text": text, "t": int(now)}
+            self.dms.append(item)
+            if len(self.dms) > 60:
+                del self.dms[:len(self.dms) - 60]
+            return item
+
+    def dms_since(self, since):
+        with self.cond:
+            items = [d for d in self.dms if d["seq"] > since][:40]
+            return items, self.dm_seq
 
 
 ROOMS = {}
@@ -160,6 +183,17 @@ font-size:13px;color:var(--dim);background:#000}
 .mini{position:absolute;right:12px;bottom:12px;padding:7px 13px;border-radius:999px;border:0;
 background:rgba(255,255,255,.14);color:#fff;font-size:12px;backdrop-filter:blur(6px)}
 .ptip{padding:10px 16px;font-size:12px;color:var(--dim);text-align:center;flex:0 0 auto}
+.dm{position:absolute;inset:0;overflow:hidden;pointer-events:none}
+.dm span{position:absolute;white-space:nowrap;font-size:15px;font-weight:600;color:#fff;
+text-shadow:0 1px 5px rgba(0,0,0,.95),0 0 2px rgba(0,0,0,.9);animation-name:fly;
+animation-timing-function:linear;animation-fill-mode:forwards;will-change:transform}
+@keyframes fly{from{transform:translateX(0)}to{transform:translateX(-120vw)}}
+.dbar{display:flex;gap:8px;padding:8px 16px 4px;flex:0 0 auto}
+.dbar input{flex:1;min-width:0;padding:11px 13px;border-radius:11px;border:1px solid var(--line);
+background:#0c1120;color:var(--text);font-size:13px;outline:none}
+.dbar input:focus{border-color:#2b3a5e}
+.dbar button{padding:0 16px;border:0;border-radius:11px;background:#1f2b46;color:#dfe6ff;
+font-size:13px;font-weight:600}
 .foot{padding:0 18px 18px;font-size:11px;color:#5d6885;text-align:center}
 </style></head><body><div id="app">
 <header id="head">
@@ -179,9 +213,11 @@ background:rgba(255,255,255,.14);color:#fff;font-size:12px;backdrop-filter:blur(
   </div>
   <div class="stage" id="stage">
     <img id="v" alt="live">
+    <div class="dm" id="dm"></div>
     <div class="loading" id="ld">正在连接主播…</div>
     <button class="mini" id="fs">全屏</button>
   </div>
+  <div class="dbar"><input id="dtxt" placeholder="发条弹幕…" maxlength="40"><button id="dsend">发送</button></div>
   <div class="ptip" id="ptip"></div>
 </div>
 </div>
@@ -192,6 +228,44 @@ var grid=document.getElementById('grid'),listEl=document.getElementById('list'),
     ptitle=document.getElementById('ptitle'),pmeta=document.getElementById('pmeta'),ptip=document.getElementById('ptip'),
     q=document.getElementById('q');
 var rooms=[],timer=null,room='',retry=0,last=-1,stall=0,tick=null;
+var dmBox=document.getElementById('dm'),dtxt=document.getElementById('dtxt'),
+    dsend=document.getElementById('dsend'),dmLast=0,dmTimer=null;
+
+function fly(text){
+  if(!dmBox)return;
+  var s=document.createElement('span');
+  s.textContent=text;
+  dmBox.appendChild(s);
+  var w=dmBox.clientWidth||300,h=dmBox.clientHeight||200;
+  var top=Math.random()*Math.max(20,h-46);
+  s.style.top=Math.max(8,Math.round(top))+'px';
+  s.style.left=w+'px';
+  var dur=Math.max(5,5.5+String(text).length*0.16);
+  s.style.animationDuration=dur+'s';
+  s.onanimationend=function(){if(s.parentNode)s.parentNode.removeChild(s)};
+  setTimeout(function(){if(s.parentNode)s.parentNode.removeChild(s)},(dur+1.5)*1000);
+}
+function pollDm(){
+  if(!room)return;
+  fetch('/danmaku/'+encodeURIComponent(room)+'?since='+dmLast,{cache:'no-store'})
+    .then(function(r){return r.json()}).then(function(j){
+      (j.items||[]).forEach(function(it){dmLast=Math.max(dmLast,it.seq);fly(it.text)});
+      if(j.last>dmLast)dmLast=j.last;
+    }).catch(function(){});
+}
+function sendDm(){
+  var t=(dtxt&&dtxt.value||'').trim();
+  if(!t||!room)return;
+  dtxt.value='';
+  fetch('/danmaku/'+encodeURIComponent(room),{method:'POST',
+    headers:{'Content-Type':'text/plain;charset=UTF-8'},body:t})
+    .then(function(){setTimeout(pollDm,150)})
+    .catch(function(){ptip.textContent='弹幕没发出去，检查网络'});
+}
+if(dsend)dsend.onclick=sendDm;
+if(dtxt)dtxt.addEventListener('keydown',function(e){
+  if(e.key==='Enter'){e.preventDefault();sendDm()}
+});
 
 function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
 function ago(s){if(s<60)return s+' 秒';if(s<3600)return Math.floor(s/60)+' 分';return Math.floor(s/3600)+' 小时'}
@@ -231,7 +305,10 @@ function applyTitle(r){
   }).catch(function(){});
 }
 function openRoom(r){
-  room=r;retry=0;last=-1;stall=0;
+  room=r;retry=0;last=-1;stall=0;dmLast=0;
+  if(dmBox)dmBox.innerHTML='';
+  if(dmTimer)clearInterval(dmTimer);
+  dmTimer=setInterval(pollDm,1500);setTimeout(pollDm,400);
   head.style.display='none';listEl.style.display='none';player.className='player on';
   ptitle.textContent='房间 '+r; pmeta.textContent=''; ptip.textContent='房间 '+r;
   applyTitle(r);
@@ -253,7 +330,8 @@ v.onload=function(){ld.className='loading hide';v.style.opacity=1;retry=0};
 v.onerror=function(){if(room)reconnect('连接断开，正在重连…')};
 
 function closeRoom(){
-  room='';if(timer)clearInterval(timer);
+  room='';if(timer)clearInterval(timer);if(dmTimer)clearInterval(dmTimer);
+  if(dmBox)dmBox.innerHTML='';dmLast=0;
   player.className='player';head.style.display='';listEl.style.display='';
   v.removeAttribute('src');history.replaceState(null,'','#/');
   load();
@@ -334,6 +412,19 @@ class Handler(BaseHTTPRequestHandler):
             self.stream(unquote(path[8:]).strip().upper())
             return
 
+        if path.startswith("/danmaku/"):
+            import json
+            name = unquote(path[9:]).strip().upper()
+            room = get_room(name)
+            try:
+                since = int(q1("since", "0"))
+            except ValueError:
+                since = 0
+            items, last = room.dms_since(since)
+            self.send_body(200, json.dumps({"items": items, "last": last}, ensure_ascii=False),
+                           "application/json; charset=utf-8")
+            return
+
         self.send_body(404, "404 Not Found")
 
     def stream(self, room_name):
@@ -376,9 +467,43 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
 
+    def post_danmaku(self, u, path):
+        import json
+        name = unquote(path[9:]).strip().upper()
+        if not name:
+            self.send_body(400, "no room")
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > 4096:
+            self.send_body(413, "bad size")
+            return
+        raw = self.rfile.read(length)
+        try:
+            text = raw.decode("utf-8", "ignore").strip()
+        except Exception:
+            text = ""
+        text = "".join(ch for ch in text if ch >= " ")[:80]
+        if not text:
+            self.send_body(400, "empty")
+            return
+        room = get_room(name)
+        item = room.add_dm(text)
+        if item is None:
+            self.send_body(429, json.dumps({"ok": False, "error": "too fast"}),
+                           "application/json; charset=utf-8")
+            return
+        self.send_body(200, json.dumps({"ok": True, "seq": item["seq"]}),
+                       "application/json; charset=utf-8")
+
     def do_POST(self):
         u = urlparse(self.path)
         path = u.path
+        if path.startswith("/danmaku/"):
+            self.post_danmaku(u, path)
+            return
         if not path.startswith("/push/"):
             self.send_body(404, "404")
             return
