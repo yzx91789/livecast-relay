@@ -87,7 +87,12 @@ class Room(object):
 
     def dms_since(self, since):
         with self.cond:
-            items = [d for d in self.dms if d["seq"] > since][:40]
+            if since <= 0:
+                # 刚打开页面时只回放最近 15 秒，避免一次性飘出一堆旧弹幕
+                cut = time.time() - 15
+                items = [d for d in self.dms if d["t"] >= cut][:20]
+            else:
+                items = [d for d in self.dms if d["seq"] > since][:40]
             return items, self.dm_seq
 
 
@@ -249,7 +254,6 @@ function pollDm(){
   if(!room)return;
   fetch('/danmaku/'+encodeURIComponent(room)+'?since='+dmLast,{cache:'no-store'})
     .then(function(r){return r.json()}).then(function(j){
-      if(!dmReady){dmReady=1;dmLast=j.last||0;return}
       (j.items||[]).forEach(function(it){dmLast=Math.max(dmLast,it.seq);fly(it.text)});
       if(j.last>dmLast)dmLast=j.last;
     }).catch(function(){});
