@@ -559,11 +559,97 @@ class Handler(BaseHTTPRequestHandler):
         self.send_body(200, json.dumps({"ok": True, "seq": item["seq"]}),
                        "application/json; charset=utf-8")
 
+    def ingest(self, u, path):
+        """
+        常连接推流：客户端 POST /ingest/房间号，chunked 上传，
+        每帧前面放 4 字节大端长度。一次连接一直推，省掉每帧的往返延迟。
+        """
+        name = unquote(path[8:]).strip().upper()
+        if not name:
+            self.send_body(400, "no room")
+            return
+        room = get_room(name)
+        if room is None:
+            self.send_body(503, "busy")
+            return
+        qs = parse_qs(u.query)
+        title = None
+        if qs.get("title"):
+            try:
+                title = unquote(qs["title"][0])[:40]
+            except Exception:
+                title = None
+        src = qs.get("src", [""])[0]
+
+        self.send_response(200)
+        self.send_header("Content-Length", "0")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        try:
+            self.wfile.flush()
+        except Exception:
+            return
+        try:
+            self.connection.settimeout(30)
+        except Exception:
+            pass
+
+        buf = b""
+        try:
+            while True:
+                line = self.rfile.readline(64)
+                if not line:
+                    break
+                line = line.strip()
+                if b";" in line:
+                    line = line.split(b";")[0]
+                if not line:
+                    continue
+                try:
+                    size = int(line, 16)
+                except ValueError:
+                    break
+                if size == 0:
+                    try:
+                        self.rfile.readline(8)
+                    except Exception:
+                        pass
+                    break
+                chunk = self.rfile.read(size)
+                if not chunk:
+                    break
+                try:
+                    self.rfile.readline(8)
+                except Exception:
+                    pass
+                buf += chunk
+                while len(buf) >= 4:
+                    n = int.from_bytes(buf[:4], "big")
+                    if n <= 0 or n > MAX_BODY:
+                        buf = b""
+                        break
+                    if len(buf) < 4 + n:
+                        break
+                    room.push(buf[4:4 + n], title, src)
+                    buf = buf[4 + n:]
+        except Exception:
+            pass
+        finally:
+            with room.cond:
+                room.updated = room.updated  # 保留最后时间
+            try:
+                self.close_connection = True
+            except Exception:
+                pass
+
     def do_POST(self):
         u = urlparse(self.path)
         path = u.path
         if path.startswith("/danmaku/"):
             self.post_danmaku(u, path)
+            return
+        if path.startswith("/ingest/"):
+            self.ingest(u, path)
             return
         if not path.startswith("/push/"):
             self.send_body(404, "404")
