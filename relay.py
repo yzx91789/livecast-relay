@@ -14,6 +14,9 @@ LiveCast 公网中转（零依赖，只用 Python 标准库）
 """
 
 import os
+import base64
+import hashlib
+import struct
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -22,6 +25,43 @@ from urllib.parse import parse_qs, unquote, urlparse
 ROOM_TTL = 90           # 多少秒没收到帧算下线
 MAX_ROOM = 200
 MAX_BODY = 3 * 1024 * 1024
+
+
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+
+def ws_accept(key):
+    return base64.b64encode(hashlib.sha1((key + WS_GUID).encode()).digest()).decode()
+
+
+def ws_read_frame(rfile):
+    """读一个 WebSocket 帧，返回 (opcode, payload)；连接断开返回 (None, None)。"""
+    hdr = rfile.read(2)
+    if not hdr or len(hdr) < 2:
+        return None, None
+    b1, b2 = hdr[0], hdr[1]
+    opcode = b1 & 0x0F
+    masked = b2 & 0x80
+    ln = b2 & 0x7F
+    if ln == 126:
+        ext = rfile.read(2)
+        if len(ext) < 2:
+            return None, None
+        ln = struct.unpack(">H", ext)[0]
+    elif ln == 127:
+        ext = rfile.read(8)
+        if len(ext) < 8:
+            return None, None
+        ln = struct.unpack(">Q", ext)[0]
+    if ln > 8 * 1024 * 1024:
+        return None, None
+    mask = rfile.read(4) if masked else None
+    data = rfile.read(ln) if ln else b""
+    if len(data) < ln:
+        return None, None
+    if mask:
+        data = bytes(d ^ mask[i % 4] for i, d in enumerate(data))
+    return opcode, data
 
 
 class Room(object):
@@ -40,6 +80,10 @@ class Room(object):
         self.dm_seq = 0
         self.last_dm_at = 0.0
         self.seen = {}         # ip -> 最后取帧时间，用来算"多少人在看"
+        self.ws_viewers = []   # WebSocket 观众
+        self.vcfg = None       # H.264 SPS/PPS
+        self.acfg = None       # AAC AudioSpecificConfig
+        self.last_key = None   # 最近一个关键帧，新观众先补这个
 
 
     def push(self, jpeg, title=None, src=None):
@@ -53,6 +97,49 @@ class Room(object):
             if src in ("camera", "screen"):
                 self.src = src
             self.cond.notify_all()
+
+    def add_ws_viewer(self, h):
+        with self.cond:
+            self.ws_viewers.append(h)
+
+    def del_ws_viewer(self, h):
+        self.cond.acquire()
+        try:
+            if h in self.ws_viewers:
+                self.ws_viewers.remove(h)
+        finally:
+            self.cond.release()
+
+    def broadcast(self, msg):
+        """推给所有 WS 观众；发不出去的顺手清掉。"""
+        dead = []
+        self.cond.acquire()
+        try:
+            viewers = list(self.ws_viewers)
+        finally:
+            self.cond.release()
+        for h in viewers:
+            try:
+                h.ws_send_raw(msg)
+            except Exception:
+                dead.append(h)
+        for h in dead:
+            self.del_ws_viewer(h)
+
+    def remember(self, msg):
+        """缓存视频参数、音频参数和最近关键帧，新观众进来先补这些。"""
+        if not msg:
+            return
+        t = msg[0]
+        if t == 0x01:
+            self.vcfg = msg
+        elif t == 0x02:
+            flags = msg[1] if len(msg) > 1 else 0
+            if flags & 0x01:
+                self.last_key = msg
+        elif t == 0x03:
+            if len(msg) > 1 and (msg[1] & 0x01):
+                self.acfg = msg
 
     def touch_viewer(self, ip):
         now = time.time()
@@ -454,6 +541,14 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(200, SHELL)
             return
 
+        if path.startswith("/ws/push/"):
+            self.ws_push(unquote(path[9:]).strip().upper())
+            return
+
+        if path.startswith("/ws/look/"):
+            self.ws_look(unquote(path[9:]).strip().upper())
+            return
+
         if path.startswith("/frame/"):
             name = unquote(path[7:]).strip().upper()
             room = None
@@ -558,6 +653,127 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_body(200, json.dumps({"ok": True, "seq": item["seq"]}),
                        "application/json; charset=utf-8")
+
+    # ---------------- WebSocket ----------------
+    def ws_handshake(self):
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        if not key:
+            return False
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", ws_accept(key))
+        self.end_headers()
+        try:
+            self.wfile.flush()
+        except Exception:
+            pass
+        self.close_connection = True
+        return True
+
+    def ws_send_raw(self, data, opcode=2):
+        n = len(data)
+        head = bytearray([0x80 | opcode])
+        if n < 126:
+            head.append(n)
+        elif n < 65536:
+            head.append(126)
+            head += struct.pack(">H", n)
+        else:
+            head.append(127)
+            head += struct.pack(">Q", n)
+        self.wfile.write(bytes(head) + data)
+        self.wfile.flush()
+
+    def ws_push(self, name):
+        """主播推流：一条常连接，视频/音频帧持续上传。"""
+        if not self.ws_handshake():
+            return
+        room = get_room(name)
+        if room is None:
+            try:
+                self.ws_send_raw(b"busy", 1)
+                self.connection.close()
+            except Exception:
+                pass
+            return
+        try:
+            self.connection.settimeout(30)
+        except Exception:
+            pass
+        total = 0
+        last_at = time.time()
+        try:
+            while True:
+                op, data = ws_read_frame(self.rfile)
+                if op is None or op == 8:
+                    break
+                if op == 9:                     # ping -> pong
+                    try:
+                        self.ws_send_raw(data, 10)
+                    except Exception:
+                        break
+                    continue
+                if op != 2 or len(data) < 2:
+                    continue
+                room.remember(data)
+                room.broadcast(data)
+                total += 1
+                last_at = time.time()
+                with room.cond:
+                    room.viewers = max(room.viewers, 1)
+        except Exception:
+            pass
+        finally:
+            try:
+                self.connection.close()
+            except Exception:
+                pass
+
+    def ws_look(self, name):
+        """观众：握手后先补参数+关键帧，再持续收帧。"""
+        if not self.ws_handshake():
+            return
+        room = get_room(name)
+        if room is None:
+            try:
+                self.ws_send_raw(b"busy", 1)
+                self.connection.close()
+            except Exception:
+                pass
+            return
+        ip = self.client_address[0] if self.client_address else "?"
+        room.add_ws_viewer(self)
+        room.touch_viewer(ip)
+        try:
+            self.connection.settimeout(120)
+        except Exception:
+            pass
+        try:
+            if room.vcfg:
+                self.ws_send_raw(room.vcfg)
+            if room.acfg:
+                self.ws_send_raw(room.acfg)
+            if room.last_key:
+                self.ws_send_raw(room.last_key)
+            while True:
+                op, data = ws_read_frame(self.rfile)
+                if op is None or op == 8:
+                    break
+                if op == 9:
+                    try:
+                        self.ws_send_raw(data, 10)
+                    except Exception:
+                        break
+                room.touch_viewer(ip)
+        except Exception:
+            pass
+        finally:
+            room.del_ws_viewer(self)
+            try:
+                self.connection.close()
+            except Exception:
+                pass
 
     def ingest(self, u, path):
         """
