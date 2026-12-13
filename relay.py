@@ -464,7 +464,8 @@ class Handler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     last = version
                     idle = time.time()
-                elif time.time() - idle > ROOM_TTL:
+                elif time.time() - idle > (8 if last < 0 else ROOM_TTL):
+                    # 一直没帧就别死等，否则重连会堆出一堆“观众”
                     break
         except Exception:
             pass
