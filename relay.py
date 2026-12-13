@@ -229,7 +229,7 @@ var grid=document.getElementById('grid'),listEl=document.getElementById('list'),
     q=document.getElementById('q');
 var rooms=[],timer=null,room='',retry=0,last=-1,stall=0,tick=null;
 var dmBox=document.getElementById('dm'),dtxt=document.getElementById('dtxt'),
-    dsend=document.getElementById('dsend'),dmLast=0,dmTimer=null;
+    dsend=document.getElementById('dsend'),dmLast=0,dmTimer=null,dmReady=0;
 
 function fly(text){
   if(!dmBox)return;
@@ -249,6 +249,7 @@ function pollDm(){
   if(!room)return;
   fetch('/danmaku/'+encodeURIComponent(room)+'?since='+dmLast,{cache:'no-store'})
     .then(function(r){return r.json()}).then(function(j){
+      if(!dmReady){dmReady=1;dmLast=j.last||0;return}
       (j.items||[]).forEach(function(it){dmLast=Math.max(dmLast,it.seq);fly(it.text)});
       if(j.last>dmLast)dmLast=j.last;
     }).catch(function(){});
@@ -305,7 +306,7 @@ function applyTitle(r){
   }).catch(function(){});
 }
 function openRoom(r){
-  room=r;retry=0;last=-1;stall=0;dmLast=0;
+  room=r;retry=0;last=-1;stall=0;dmLast=0;dmReady=0;
   if(dmBox)dmBox.innerHTML='';
   if(dmTimer)clearInterval(dmTimer);
   dmTimer=setInterval(pollDm,1500);setTimeout(pollDm,400);
@@ -331,7 +332,7 @@ v.onerror=function(){if(room)reconnect('连接断开，正在重连…')};
 
 function closeRoom(){
   room='';if(timer)clearInterval(timer);if(dmTimer)clearInterval(dmTimer);
-  if(dmBox)dmBox.innerHTML='';dmLast=0;
+  if(dmBox)dmBox.innerHTML='';dmLast=0;dmReady=0;
   player.className='player';head.style.display='';listEl.style.display='';
   v.removeAttribute('src');history.replaceState(null,'','#/');
   load();
@@ -347,7 +348,9 @@ document.getElementById('fs').onclick=function(e){e.stopPropagation();fs()};
 stage.onclick=fs;
 
 var m=location.hash.match(/^#\\/?(.+)$/);
-if(m&&m[1]&&m[1]!=='/'){openRoom(decodeURIComponent(m[1]).toUpperCase())}else{load();setInterval(load,4000)}
+var fromPath=location.pathname.match(/^\\/w\\/([^\\/]+)\\/?$/);
+var bootRoom=(m&&m[1]&&m[1]!=='/')?m[1]:(fromPath?fromPath[1]:'');
+if(bootRoom){openRoom(decodeURIComponent(bootRoom).toUpperCase())}else{load();setInterval(load,4000)}
 </script></body></html>"""
 
 
