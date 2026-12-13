@@ -322,10 +322,11 @@ function openRoom(r){
     fetch('/health?room='+encodeURIComponent(room),{cache:'no-store'}).then(function(x){return x.json()})
       .then(function(j){
         pmeta.textContent=j.viewers+' 人在看';
+        if(v.naturalWidth>0&&ld.className.indexOf('hide')<0){ld.className='loading hide';v.style.opacity=1;retry=0}
         if(j.v!==last){last=j.v;stall=0;if(ld.className.indexOf('hide')<0&&retry>0){v.src='/stream/'+room+'?r='+(++retry)}}
         else{
           if(j.v===0){stall=0;ld.className='loading';ld.textContent='主播还没把画面推上来…';v.style.opacity=.2}
-          else{stall++;if(stall>=4){stall=0;reconnect('画面卡住了，正在重连…')}}
+          else{stall++;if(stall>=4){stall=0;reconnect('主播暂时没画面（可能锁屏或切后台了），正在等待…')}}
         }
       }).catch(function(){reconnect('网络不稳定，正在重连…')});
   },2500);
