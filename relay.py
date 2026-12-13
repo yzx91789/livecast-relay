@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+LiveCast 公网中转（零依赖，只用 Python 标准库）
+
+  POST /push/<房间号>?title=房间名&src=camera|screen   主播推一帧 JPEG
+  GET  /stream/<房间号>    MJPEG 实时画面
+  GET  /rooms?q=关键词      正在直播的房间列表（搜索用）
+  GET  /                   统一观看端（搜索 + 列表 + 播放，一个页面搞定）
+  GET  /w/<房间号>          同一个页面，直接进某个房间
+  GET  /health            健康检查
+
+部署到免费平台（Render 等）时，平台用环境变量 PORT 指定端口。
+"""
+
+import os
+import threading
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, unquote, urlparse
+
+ROOM_TTL = 90           # 多少秒没收到帧算下线
+MAX_ROOM = 200
+MAX_BODY = 3 * 1024 * 1024
+
+
+class Room(object):
+    def __init__(self, name):
+        self.name = name
+        self.cond = threading.Condition()
+        self.frame = None
+        self.version = 0
+        self.updated = time.time()
+        self.started = time.time()
+        self.title = ""
+        self.src = "camera"
+        self.viewers = 0
+        self.total = 0
+
+    def push(self, jpeg, title=None, src=None):
+        with self.cond:
+            self.frame = jpeg
+            self.version += 1
+            self.total += 1
+            self.updated = time.time()
+            if title:
+                self.title = title
+            if src in ("camera", "screen"):
+                self.src = src
+            self.cond.notify_all()
+
+    def wait_frame(self, last, timeout=2.0):
+        with self.cond:
+            if self.version == last:
+                self.cond.wait(timeout)
+            return self.version, self.frame
+
+    def info(self):
+        with self.cond:
+            return {
+                "room": self.name,
+                "title": self.title or ("房间 " + self.name),
+                "src": self.src,
+                "viewers": self.viewers,
+                "frames": self.total,
+                "live": (time.time() - self.updated) < ROOM_TTL,
+                "age": int(time.time() - self.started),
+            }
+
+
+ROOMS = {}
+ROOMS_LOCK = threading.Lock()
+
+
+def get_room(name):
+    with ROOMS_LOCK:
+        room = ROOMS.get(name)
+        if room is None:
+            if len(ROOMS) >= MAX_ROOM:
+                # 先清掉明显过期的
+                now = time.time()
+                for k in [k for k, v in ROOMS.items() if now - v.updated > ROOM_TTL]:
+                    ROOMS.pop(k, None)
+            if len(ROOMS) >= MAX_ROOM:
+                return None
+            room = Room(name)
+            ROOMS[name] = room
+        return room
+
+
+def list_rooms(keyword=""):
+    now = time.time()
+    kw = (keyword or "").strip().lower()
+    out = []
+    with ROOMS_LOCK:
+        items = list(ROOMS.values())
+    for r in items:
+        info = r.info()
+        if not info["live"]:
+            continue
+        if kw and kw not in info["room"].lower() and kw not in info["title"].lower():
+            continue
+        out.append(info)
+    out.sort(key=lambda x: (-x["viewers"], -x["frames"]))
+    return out
+
+
+# ----------------------------------------------------------------------
+# 页面
+# ----------------------------------------------------------------------
+SHELL = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>LiveCast 观看</title>
+<style>
+:root{--bg:#070a12;--card:#101627;--line:#1d2740;--text:#eef1ff;--dim:#8d99b8;
+--teal:#2ee6c5;--red:#ff2d55;--blue:#3b82f6}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--text);
+font-family:system-ui,-apple-system,'PingFang SC','Noto Sans SC',sans-serif}
+body{overflow:hidden}
+#app{height:100%;display:flex;flex-direction:column}
+header{padding:18px 18px 12px;flex:0 0 auto}
+.brand{display:flex;align-items:center;gap:8px;font-size:20px;font-weight:700;letter-spacing:.3px}
+.brand i{width:10px;height:10px;border-radius:50%;background:var(--teal);
+box-shadow:0 0 12px rgba(46,230,197,.8);display:block}
+.sub{margin-top:4px;font-size:12px;color:var(--dim)}
+.search{margin-top:14px;display:flex;gap:8px}
+.search input{flex:1;min-width:0;padding:13px 14px;border-radius:12px;border:1px solid var(--line);
+background:#0c1120;color:var(--text);font-size:14px;outline:none}
+.search input:focus{border-color:#2b3a5e}
+.search button{padding:0 16px;border:0;border-radius:12px;background:var(--blue);color:#fff;
+font-size:14px;font-weight:600}
+.list{flex:1;overflow-y:auto;padding:6px 18px 24px}
+.grid{display:grid;gap:10px}
+@media(min-width:760px){.grid{grid-template-columns:1fr 1fr}}
+.card{display:flex;align-items:center;gap:12px;padding:14px;border-radius:14px;
+background:var(--card);border:1px solid var(--line)}
+.card .ic{width:42px;height:42px;border-radius:12px;display:flex;align-items:center;
+justify-content:center;font-size:19px;background:rgba(59,130,246,.14);flex:0 0 auto}
+.card .mid{flex:1;min-width:0}
+.card .t{font-size:15px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.card .m{margin-top:3px;font-size:12px;color:var(--dim);display:flex;gap:8px;flex-wrap:wrap}
+.card .dot{width:6px;height:6px;border-radius:50%;background:var(--red);display:inline-block;
+vertical-align:1px;margin-right:4px}
+.empty{padding:40px 10px;text-align:center;color:var(--dim);font-size:13px;line-height:1.9}
+.empty b{display:block;font-size:15px;color:#c9cfe8;margin-bottom:6px}
+.player{flex:1;display:none;flex-direction:column;min-height:0}
+.player.on{display:flex}
+.pbar{display:flex;align-items:center;gap:10px;padding:12px 16px;flex:0 0 auto}
+.back{border:0;background:#131a2c;color:var(--text);width:36px;height:36px;border-radius:10px;
+font-size:16px}
+.ptitle{font-size:14px;font-weight:600;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pmeta{margin-left:auto;font-size:12px;color:var(--dim);white-space:nowrap}
+.stage{flex:1;position:relative;background:#000;display:flex;align-items:center;
+justify-content:center;overflow:hidden;min-height:0}
+#v{max-width:100%;max-height:100%;display:block;transition:opacity .25s}
+.loading{position:absolute;inset:0;display:flex;align-items:center;justify-content:center;
+font-size:13px;color:var(--dim);background:#000}
+.loading.hide{display:none}
+.mini{position:absolute;right:12px;bottom:12px;padding:7px 13px;border-radius:999px;border:0;
+background:rgba(255,255,255,.14);color:#fff;font-size:12px;backdrop-filter:blur(6px)}
+.ptip{padding:10px 16px;font-size:12px;color:var(--dim);text-align:center;flex:0 0 auto}
+.foot{padding:0 18px 18px;font-size:11px;color:#5d6885;text-align:center}
+</style></head><body><div id="app">
+<header id="head">
+  <div class="brand"><i></i>LiveCast</div>
+  <div class="sub">正在直播的房间，点一个就能看</div>
+  <div class="search">
+    <input id="q" placeholder="搜索房间名或房间号" autocomplete="off">
+    <button id="go">刷新</button>
+  </div>
+</header>
+<div class="list" id="list"><div class="grid" id="grid"></div></div>
+<div class="player" id="player">
+  <div class="pbar">
+    <button class="back" id="back">‹</button>
+    <div class="ptitle" id="ptitle">房间</div>
+    <div class="pmeta" id="pmeta"></div>
+  </div>
+  <div class="stage" id="stage">
+    <img id="v" alt="live">
+    <div class="loading" id="ld">正在连接主播…</div>
+    <button class="mini" id="fs">全屏</button>
+  </div>
+  <div class="ptip" id="ptip"></div>
+</div>
+</div>
+<script>
+var grid=document.getElementById('grid'),listEl=document.getElementById('list'),
+    head=document.getElementById('head'),player=document.getElementById('player'),
+    v=document.getElementById('v'),ld=document.getElementById('ld'),stage=document.getElementById('stage'),
+    ptitle=document.getElementById('ptitle'),pmeta=document.getElementById('pmeta'),ptip=document.getElementById('ptip'),
+    q=document.getElementById('q');
+var rooms=[],timer=null,room='',retry=0,last=-1,stall=0,tick=null;
+
+function esc(s){return String(s).replace(/[&<>"]/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]})}
+function ago(s){if(s<60)return s+' 秒';if(s<3600)return Math.floor(s/60)+' 分';return Math.floor(s/3600)+' 小时'}
+
+function render(){
+  if(!rooms.length){
+    grid.innerHTML='<div class="empty"><b>还没有人在直播</b>让主播在 App 里点开播，这里几秒后就会刷出来</div>';
+    return;
+  }
+  grid.innerHTML=rooms.map(function(r){
+    return '<div class="card" data-room="'+esc(r.room)+'">'+
+      '<div class="ic">'+(r.src==='screen'?'🖥':'📷')+'</div>'+
+      '<div class="mid"><div class="t">'+esc(r.title)+'</div>'+
+      '<div class="m"><span><span class="dot"></span>'+r.viewers+' 人在看</span>'+
+      '<span>房间 '+esc(r.room)+'</span><span>已播 '+ago(r.age)+'</span></div></div>'+
+      '<div style="color:#5d6885">›</div></div>';
+  }).join('');
+  Array.prototype.forEach.call(grid.querySelectorAll('.card'),function(el){
+    el.onclick=function(){openRoom(el.getAttribute('data-room'))};
+  });
+}
+
+function load(){
+  var kw=q.value.trim();
+  fetch('/rooms?q='+encodeURIComponent(kw),{cache:'no-store'})
+    .then(function(r){return r.json()}).then(function(j){rooms=j.rooms||[];render()})
+    .catch(function(){});
+}
+
+function findRoom(r){for(var i=0;i<rooms.length;i++){if(rooms[i].room===r)return rooms[i]}return null}
+function applyTitle(r){
+  var info=findRoom(r);
+  if(info){ptitle.textContent=info.title;ptip.textContent=info.title+' · 房间 '+r;return}
+  fetch('/rooms?q='+encodeURIComponent(r),{cache:'no-store'}).then(function(x){return x.json()}).then(function(j){
+    var one=(j.rooms||[]).filter(function(x){return x.room===r})[0];
+    if(one){ptitle.textContent=one.title;ptip.textContent=one.title+' · 房间 '+r}
+  }).catch(function(){});
+}
+function openRoom(r){
+  room=r;retry=0;last=-1;stall=0;
+  head.style.display='none';listEl.style.display='none';player.className='player on';
+  ptitle.textContent='房间 '+r; pmeta.textContent=''; ptip.textContent='房间 '+r;
+  applyTitle(r);
+  v.src='/stream/'+r+'?r=0'; ld.className='loading'; ld.textContent='正在连接主播…'; v.style.opacity=.3;
+  if(timer)clearInterval(timer);
+  timer=setInterval(function(){
+    fetch('/health?room='+encodeURIComponent(room),{cache:'no-store'}).then(function(x){return x.json()})
+      .then(function(j){
+        pmeta.textContent=j.viewers+' 人在看';
+        if(j.v!==last){last=j.v;stall=0;if(ld.className.indexOf('hide')<0&&retry>0){v.src='/stream/'+room+'?r='+(++retry)}}
+        else{stall++;if(stall>=2){stall=0;reconnect('画面卡住了，正在重连…')}}
+      }).catch(function(){reconnect('网络不稳定，正在重连…')});
+  },2500);
+  if(location.hash!=='#'+r)history.replaceState(null,'','#/'+r);
+}
+function reconnect(msg){ld.className='loading';ld.textContent=msg;v.style.opacity=.3;
+  setTimeout(function(){v.src='/stream/'+room+'?r='+(++retry)},600)}
+v.onload=function(){ld.className='loading hide';v.style.opacity=1;retry=0};
+v.onerror=function(){if(room)reconnect('连接断开，正在重连…')};
+
+function closeRoom(){
+  room='';if(timer)clearInterval(timer);
+  player.className='player';head.style.display='';listEl.style.display='';
+  v.removeAttribute('src');history.replaceState(null,'','#/');
+  load();
+}
+document.getElementById('back').onclick=closeRoom;
+document.getElementById('go').onclick=load;
+q.addEventListener('input',function(){clearTimeout(q._t);q._t=setTimeout(load,250)});
+q.addEventListener('keydown',function(e){if(e.key==='Enter')load()});
+function fs(){var d=document.documentElement;
+  if(document.fullscreenElement){document.exitFullscreen&&document.exitFullscreen()}
+  else{d.requestFullscreen&&d.requestFullscreen()}}
+document.getElementById('fs').onclick=function(e){e.stopPropagation();fs()};
+stage.onclick=fs;
+
+var m=location.hash.match(/^#\\/?(.+)$/);
+if(m&&m[1]&&m[1]!=='/'){openRoom(decodeURIComponent(m[1]).toUpperCase())}else{load();setInterval(load,4000)}
+</script></body></html>"""
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "LiveCastRelay"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def send_body(self, code, body, ctype="text/html; charset=utf-8", extra=None):
+        if isinstance(body, str):
+            body = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        if extra:
+            for k, v in extra.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        path = u.path
+        qs = parse_qs(u.query)
+
+        def q1(k, default=""):
+            v = qs.get(k)
+            return v[0] if v else default
+
+        if path in ("/", "/index.html", "/watch"):
+            self.send_body(200, SHELL)
+            return
+
+        if path == "/rooms":
+            data = list_rooms(q1("q"))
+            import json
+            self.send_body(200, json.dumps({"rooms": data}, ensure_ascii=False),
+                           "application/json; charset=utf-8")
+            return
+
+        if path == "/health":
+            name = q1("room")
+            room = None
+            with ROOMS_LOCK:
+                room = ROOMS.get(name) if name else None
+            import json
+            payload = {"ok": True, "rooms": len(ROOMS), "v": room.version if room else 0,
+                       "viewers": room.viewers if room else 0}
+            self.send_body(200, json.dumps(payload), "application/json; charset=utf-8")
+            return
+
+        if path.startswith("/w/"):
+            self.send_body(200, SHELL)
+            return
+
+        if path.startswith("/stream/"):
+            self.stream(unquote(path[8:]).strip().upper())
+            return
+
+        self.send_body(404, "404 Not Found")
+
+    def stream(self, room_name):
+        room = get_room(room_name)
+        if room is None:
+            self.send_body(503, "busy")
+            return
+        with room.cond:
+            room.viewers += 1
+        self.send_response(200)
+        self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+        self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.close_connection = True
+        last = -1
+        idle = time.time()
+        try:
+            while True:
+                version, frame = room.wait_frame(last, 2.0)
+                if frame is not None and version != last:
+                    head = ("--frame\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n"
+                            % len(frame)).encode("ascii")
+                    self.wfile.write(head)
+                    self.wfile.write(frame)
+                    self.wfile.write(b"\r\n")
+                    self.wfile.flush()
+                    last = version
+                    idle = time.time()
+                elif time.time() - idle > ROOM_TTL:
+                    break
+        except Exception:
+            pass
+        finally:
+            with room.cond:
+                room.viewers = max(0, room.viewers - 1)
+            try:
+                self.wfile.close()
+            except Exception:
+                pass
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        path = u.path
+        if not path.startswith("/push/"):
+            self.send_body(404, "404")
+            return
+        room_name = unquote(path[6:]).strip().upper()
+        if not room_name:
+            self.send_body(400, "no room")
+            return
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            length = 0
+        if length <= 0 or length > MAX_BODY:
+            self.send_body(413, "bad size")
+            return
+        data = self.rfile.read(length)
+        room = get_room(room_name)
+        if room is None:
+            self.send_body(503, "busy")
+            return
+        qs = parse_qs(u.query)
+        title = None
+        if qs.get("title"):
+            try:
+                title = unquote(qs["title"][0])[:40]
+            except Exception:
+                title = None
+        src = qs.get("src", [""])[0]
+        room.push(data, title, src)
+        self.send_body(204, b"", "text/plain")
+
+    def do_OPTIONS(self):
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "POST, GET, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+def main():
+    port = int(os.environ.get("PORT", "8000"))
+    httpd = ThreadingHTTPServer(("0.0.0.0", port), Handler)
+    httpd.daemon_threads = True
+    print("LiveCast relay listening on 0.0.0.0:%d" % port, flush=True)
+    httpd.serve_forever()
+
+
+if __name__ == "__main__":
+    main()
