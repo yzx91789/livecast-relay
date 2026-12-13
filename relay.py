@@ -247,8 +247,7 @@ function fly(text){
   s.style.left=w+'px';
   var dur=Math.max(5,5.5+String(text).length*0.16);
   s.style.animationDuration=dur+'s';
-  s.onanimationend=function(){if(s.parentNode)s.parentNode.removeChild(s)};
-  setTimeout(function(){if(s.parentNode)s.parentNode.removeChild(s)},(dur+1.5)*1000);
+  setTimeout(function(){if(s.parentNode)s.parentNode.removeChild(s)},(dur+0.6)*1000);
 }
 function pollDm(){
   if(!room)return;
