@@ -16,6 +16,7 @@ LiveCast 公网中转（零依赖，只用 Python 标准库）
 import os
 import base64
 import hashlib
+import queue
 import socket
 import struct
 import threading
@@ -23,7 +24,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, unquote, urlparse
 
-ROOM_TTL = 90           # 多少秒没收到帧算下线
+ROOM_TTL = 180          # 多少秒没收到帧算下线（还在被观看的房间不算）
 MAX_ROOM = 200
 MAX_BODY = 3 * 1024 * 1024
 
@@ -120,10 +121,18 @@ class Room(object):
         finally:
             self.cond.release()
         for h in viewers:
+            q = getattr(h, "ws_q", None)
+            if q is None:
+                continue
             try:
-                h.ws_send_raw(msg)
+                q.put_nowait(msg)
             except Exception:
-                dead.append(h)
+                # 队列满说明这个观众跟不上了，丢最旧的保最新
+                try:
+                    q.get_nowait()
+                    q.put_nowait(msg)
+                except Exception:
+                    dead.append(h)
         for h in dead:
             self.del_ws_viewer(h)
 
@@ -205,7 +214,13 @@ def get_room(name):
             if len(ROOMS) >= MAX_ROOM:
                 # 先清掉明显过期的
                 now = time.time()
-                for k in [k for k, v in ROOMS.items() if now - v.updated > ROOM_TTL]:
+                for k, v in list(ROOMS.items()):
+                    if now - v.updated <= ROOM_TTL:
+                        continue
+                    # 还有人挂在看：先别删，否则观众会永远停在旧对象上黑屏
+                    if getattr(v, "ws_viewers", None):
+                        v.updated = now
+                        continue
                     ROOMS.pop(k, None)
             if len(ROOMS) >= MAX_ROOM:
                 return None
@@ -683,8 +698,29 @@ class Handler(BaseHTTPRequestHandler):
         else:
             head.append(127)
             head += struct.pack(">Q", n)
-        self.wfile.write(bytes(head) + data)
-        self.wfile.flush()
+        lock = getattr(self, "wlock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self.wlock = lock
+        with lock:
+            self.wfile.write(bytes(head) + data)
+            self.wfile.flush()
+
+    def ws_sender(self):
+        """观众连接单独的发送线程：主播线程只管往队列塞，不会被慢观众拖住。"""
+        q = self.ws_q
+        while True:
+            msg = q.get()
+            if msg is None:
+                break
+            try:
+                self.ws_send_raw(msg)
+            except Exception:
+                break
+        try:
+            self.connection.close()
+        except Exception:
+            pass
 
     def ws_push(self, name):
         """主播推流：一条常连接，视频/音频帧持续上传。"""
@@ -736,9 +772,10 @@ class Handler(BaseHTTPRequestHandler):
                 last_at = time.time()
                 with room.cond:
                     room.viewers = max(room.viewers, 1)
-        except Exception:
-            pass
+        except Exception as e:
+            print("ws_push end:", repr(e), "frames=", total, flush=True)
         finally:
+            print("ws_push closed after", total, "frames, idle=", idle, flush=True)
             try:
                 self.connection.close()
             except Exception:
@@ -757,19 +794,23 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
         ip = self.client_address[0] if self.client_address else "?"
+        self.ws_q = queue.Queue(maxsize=16)
         room.add_ws_viewer(self)
         room.touch_viewer(ip)
         try:
-            self.connection.settimeout(10)   # 观众发不出去别拖住主播线程
+            self.connection.settimeout(300)
         except Exception:
             pass
+        sender = threading.Thread(target=self.ws_sender, daemon=True)
+        sender.start()
+        print("ws_look start", name, "vcfg", bool(room.vcfg), "key", bool(room.last_key), flush=True)
         try:
-            if room.vcfg:
-                self.ws_send_raw(room.vcfg)
-            if room.acfg:
-                self.ws_send_raw(room.acfg)
-            if room.last_key:
-                self.ws_send_raw(room.last_key)
+            for m in (room.vcfg, room.acfg, room.last_key):
+                if m:
+                    try:
+                        self.ws_q.put_nowait(m)
+                    except Exception:
+                        pass
             while True:
                 op, data = ws_read_frame(self.rfile)
                 if op is None or op == 8:
@@ -784,6 +825,10 @@ class Handler(BaseHTTPRequestHandler):
             pass
         finally:
             room.del_ws_viewer(self)
+            try:
+                self.ws_q.put_nowait(None)
+            except Exception:
+                pass
             try:
                 self.connection.close()
             except Exception:
