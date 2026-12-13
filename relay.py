@@ -611,15 +611,16 @@ class Handler(BaseHTTPRequestHandler):
                     break
                 if size == 0:
                     try:
-                        self.rfile.readline(8)
+                        self.rfile.read(2)
                     except Exception:
                         pass
                     break
                 chunk = self.rfile.read(size)
                 if not chunk:
                     break
+                # chunk 数据后面固定跟一个 CRLF，必须按字节读，不能 readline
                 try:
-                    self.rfile.readline(8)
+                    self.rfile.read(2)
                 except Exception:
                     pass
                 buf += chunk
