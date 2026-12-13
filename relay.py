@@ -16,6 +16,7 @@ LiveCast 公网中转（零依赖，只用 Python 标准库）
 import os
 import base64
 import hashlib
+import socket
 import struct
 import threading
 import time
@@ -698,14 +699,27 @@ class Handler(BaseHTTPRequestHandler):
                 pass
             return
         try:
-            self.connection.settimeout(30)
+            self.connection.settimeout(45)
         except Exception:
             pass
         total = 0
+        idle = 0
         last_at = time.time()
         try:
             while True:
-                op, data = ws_read_frame(self.rfile)
+                try:
+                    op, data = ws_read_frame(self.rfile)
+                except socket.timeout:
+                    # 主播端可能因为锁屏/切后台短暂停采，别急着断，发 ping 探活
+                    idle += 1
+                    if idle >= 4:
+                        break
+                    try:
+                        self.ws_send_raw(b"", 9)
+                    except Exception:
+                        break
+                    continue
+                idle = 0
                 if op is None or op == 8:
                     break
                 if op == 9:                     # ping -> pong
@@ -746,7 +760,7 @@ class Handler(BaseHTTPRequestHandler):
         room.add_ws_viewer(self)
         room.touch_viewer(ip)
         try:
-            self.connection.settimeout(120)
+            self.connection.settimeout(10)   # 观众发不出去别拖住主播线程
         except Exception:
             pass
         try:
