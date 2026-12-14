@@ -616,6 +616,18 @@ class Handler(BaseHTTPRequestHandler):
             self.ws_look(unquote(path[9:]).strip().upper())
             return
 
+        if path.startswith("/sig/"):
+            name = unquote(path[5:]).strip().upper()
+            with SIG_LOCK:
+                r = SIG_ROOMS.get(name)
+                pub = bool(r and r.get("pub") is not None)
+                subs = len(r["subs"]) if r else 0
+            import json
+            self.send_body(200, json.dumps({"room": name, "pub": pub, "subs": subs}),
+                           "application/json; charset=utf-8",
+                           {"Cache-Control": "no-store"})
+            return
+
         if path.startswith("/ws/sign/"):
             self.sig_peer(unquote(path[9:]).strip().upper(),
                           (q1("role") or "pub").lower(), q1("id") or "0")
