@@ -16,6 +16,7 @@ LiveCast 公网中转（零依赖，只用 Python 标准库）
 import os
 import base64
 import hashlib
+import json
 import queue
 import socket
 import struct
@@ -60,6 +61,50 @@ def ws_read_frame(rfile):
     mask = rfile.read(4) if masked else None
     data = rfile.read(ln) if ln else b""
     if len(data) < ln:
+        return None, None
+    if mask:
+        data = bytes(d ^ mask[i % 4] for i, d in enumerate(data))
+    return opcode, data
+
+
+def ws_read_frame_conn(conn):
+    """直接从 socket 读一帧。信令握手后 rfile 缓冲不可靠，只能自己读。"""
+    def rx(n):
+        buf = b""
+        while len(buf) < n:
+            try:
+                c = conn.recv(n - len(buf))
+            except Exception:
+                return None
+            if not c:
+                return None
+            buf += c
+        return buf
+
+    hdr = rx(2)
+    if not hdr:
+        return None, None
+    b1, b2 = hdr[0], hdr[1]
+    opcode = b1 & 0x0F
+    masked = b2 & 0x80
+    ln = b2 & 0x7F
+    if ln == 126:
+        ext = rx(2)
+        if ext is None:
+            return None, None
+        ln = struct.unpack(">H", ext)[0]
+    elif ln == 127:
+        ext = rx(8)
+        if ext is None:
+            return None, None
+        ln = struct.unpack(">Q", ext)[0]
+    if ln > 8 * 1024 * 1024:
+        return None, None
+    mask = rx(4) if masked else None
+    if masked and mask is None:
+        return None, None
+    data = rx(ln) if ln else b""
+    if data is None:
         return None, None
     if mask:
         data = bytes(d ^ mask[i % 4] for i, d in enumerate(data))
@@ -500,6 +545,12 @@ if(bootRoom){openRoom(decodeURIComponent(bootRoom).toUpperCase())}else{load();se
 </script></body></html>"""
 
 
+# ---------------- WebRTC 信令房间 ----------------
+# 只转发 JSON，不碰媒体流：主播和观众自己用 STUN 打洞直连。
+SIG_ROOMS = {}
+SIG_LOCK = threading.Lock()
+
+
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     server_version = "LiveCastRelay"
@@ -563,6 +614,11 @@ class Handler(BaseHTTPRequestHandler):
 
         if path.startswith("/ws/look/"):
             self.ws_look(unquote(path[9:]).strip().upper())
+            return
+
+        if path.startswith("/ws/sign/"):
+            self.sig_peer(unquote(path[9:]).strip().upper(),
+                          (q1("role") or "pub").lower(), q1("id") or "0")
             return
 
         if path.startswith("/frame/"):
@@ -687,6 +743,91 @@ class Handler(BaseHTTPRequestHandler):
         self.close_connection = True
         return True
 
+    def sig_peer(self, room, role, cid):
+        """WebRTC 信令：pub 一份，sub 多份，消息带 to/from 定向转发。"""
+        if not self.ws_handshake():
+            return
+        if not hasattr(self, "wlock"):
+            self.wlock = threading.Lock()
+        with SIG_LOCK:
+            r = SIG_ROOMS.get(room)
+            if r is None:
+                r = {"pub": None, "subs": {}}
+                SIG_ROOMS[room] = r
+            if role == "pub":
+                r["pub"] = self
+            else:
+                r["subs"][cid] = self
+        peers = r
+
+        def send_to(h, obj):
+            if h is None:
+                return
+            try:
+                h.ws_send_raw(json.dumps(obj, ensure_ascii=False).encode("utf-8"), 1)
+            except Exception:
+                pass
+
+        if role == "sub":
+            send_to(peers.get("pub"), {"t": "join", "from": cid})
+        else:
+            for sid in list(peers["subs"].keys()):
+                send_to(self, {"t": "join", "from": sid})
+
+        try:
+            self.connection.settimeout(40)
+        except Exception:
+            pass
+        try:
+            while True:
+                try:
+                    op, data = ws_read_frame_conn(self.connection)
+                except socket.timeout:
+                    try:
+                        self.ws_send_raw(b"", 9)
+                    except Exception:
+                        break
+                    continue
+                except Exception:
+                    break
+                if op is None or op == 8:
+                    break
+                if op == 9:
+                    try:
+                        self.ws_send_raw(data, 10)
+                    except Exception:
+                        break
+                    continue
+                if op not in (1, 2):
+                    continue
+                try:
+                    msg = json.loads(data.decode("utf-8", "ignore"))
+                except Exception:
+                    continue
+                msg["from"] = cid
+                to = msg.get("to")
+                if to is not None:
+                    msg.pop("to", None)
+                if role == "sub":
+                    send_to(peers.get("pub"), msg)
+                elif to is not None:
+                    send_to(peers["subs"].get(to), msg)
+        except Exception:
+            pass
+        finally:
+            with SIG_LOCK:
+                r2 = SIG_ROOMS.get(room)
+                if r2 is not None:
+                    if role == "pub" and r2.get("pub") is self:
+                        r2["pub"] = None
+                    elif role == "sub":
+                        r2["subs"].pop(cid, None)
+                    if r2.get("pub") is None and not r2.get("subs"):
+                        SIG_ROOMS.pop(room, None)
+            if role == "pub":
+                for h in list(peers.get("subs", {}).values()):
+                    send_to(h, {"t": "bye"})
+
     def ws_send_raw(self, data, opcode=2):
         n = len(data)
         head = bytearray([0x80 | opcode])
@@ -744,7 +885,7 @@ class Handler(BaseHTTPRequestHandler):
         try:
             while True:
                 try:
-                    op, data = ws_read_frame(self.rfile)
+                    op, data = ws_read_frame_conn(self.connection)
                 except socket.timeout:
                     # 主播端可能因为锁屏/切后台短暂停采，别急着断，发 ping 探活
                     idle += 1
