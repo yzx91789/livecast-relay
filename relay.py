@@ -547,7 +547,7 @@ if(bootRoom){openRoom(decodeURIComponent(bootRoom).toUpperCase())}else{load();se
 
 # ---------------- WebRTC 信令房间 ----------------
 # 只转发 JSON，不碰媒体流：主播和观众自己用 STUN 打洞直连。
-RELAY_VERSION = "v6-webRTC-sig"
+RELAY_VERSION = "v7-look-fix"
 SIG_ROOMS = {}
 SIG_LOCK = threading.Lock()
 
@@ -966,7 +966,8 @@ class Handler(BaseHTTPRequestHandler):
                     except Exception:
                         pass
             while True:
-                op, data = ws_read_frame(self.rfile)
+                # 必须用 conn 版本：rfile 在握手后可能立刻返回 EOF，会把观众误踢
+                op, data = ws_read_frame_conn(self.connection)
                 if op is None or op == 8:
                     break
                 if op == 9:
