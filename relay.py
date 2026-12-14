@@ -547,6 +547,7 @@ if(bootRoom){openRoom(decodeURIComponent(bootRoom).toUpperCase())}else{load();se
 
 # ---------------- WebRTC 信令房间 ----------------
 # 只转发 JSON，不碰媒体流：主播和观众自己用 STUN 打洞直连。
+RELAY_VERSION = "v6-webRTC-sig"
 SIG_ROOMS = {}
 SIG_LOCK = threading.Lock()
 
@@ -599,7 +600,7 @@ class Handler(BaseHTTPRequestHandler):
             with ROOMS_LOCK:
                 room = ROOMS.get(name) if name else None
             import json
-            payload = {"ok": True, "rooms": len(ROOMS), "v": room.version if room else 0,
+            payload = {"ok": True, "ver": RELAY_VERSION, "rooms": len(ROOMS), "v": room.version if room else 0,
                        "viewers": room.viewers if room else 0}
             self.send_body(200, json.dumps(payload), "application/json; charset=utf-8")
             return
