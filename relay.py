@@ -145,6 +145,18 @@ class Room(object):
                 self.src = src
             self.cond.notify_all()
 
+    def mark_push(self, msg=None, title=None, src=None):
+        """WS 推流每帧都调用：刷新活跃时间与帧计数，房间才会被判为在线。"""
+        with self.cond:
+            if msg is not None:
+                self.version += 1
+            self.total += 1
+            self.updated = time.time()
+            if title:
+                self.title = title
+            if src in ("camera", "screen"):
+                self.src = src
+
     def add_ws_viewer(self, h):
         with self.cond:
             self.ws_viewers.append(h)
@@ -554,7 +566,7 @@ if(bootRoom){openRoom(decodeURIComponent(bootRoom).toUpperCase())}else{load();se
 
 # ---------------- WebRTC 信令房间 ----------------
 # 只转发 JSON，不碰媒体流：主播和观众自己用 STUN 打洞直连。
-RELAY_VERSION = "v12-bind-room"
+RELAY_VERSION = "v13-live-frame"
 SHOTS = {}
 SHOT_LOCK = threading.Lock()
 SIG_ROOMS = {}
@@ -668,7 +680,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/ws/push/"):
-            self.ws_push(unquote(path[9:]).strip().upper())
+            self.ws_push(unquote(path[9:]).strip().upper(), q1("title"), q1("src"))
             return
 
         if path.startswith("/ws/look/"):
@@ -961,7 +973,7 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
 
-    def ws_push(self, name):
+    def ws_push(self, name, title=None, src=None):
         """主播推流：一条常连接，视频/音频帧持续上传。"""
         if not self.ws_handshake():
             return
@@ -973,6 +985,12 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return
+        if title or src:
+            with room.cond:
+                if title:
+                    room.title = title
+                if src in ("camera", "screen"):
+                    room.src = src
         try:
             self.connection.settimeout(45)
         except Exception:
@@ -1005,12 +1023,11 @@ class Handler(BaseHTTPRequestHandler):
                     continue
                 if op != 2 or len(data) < 2:
                     continue
+                room.mark_push(data)
                 room.remember(data)
                 room.broadcast(data)
                 total += 1
                 last_at = time.time()
-                with room.cond:
-                    room.viewers = max(room.viewers, 1)
         except Exception as e:
             print("ws_push end:", repr(e), "frames=", total, flush=True)
         finally:
