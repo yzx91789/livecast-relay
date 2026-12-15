@@ -547,7 +547,7 @@ if(bootRoom){openRoom(decodeURIComponent(bootRoom).toUpperCase())}else{load();se
 
 # ---------------- WebRTC 信令房间 ----------------
 # 只转发 JSON，不碰媒体流：主播和观众自己用 STUN 打洞直连。
-RELAY_VERSION = "v9-ctl-ack"
+RELAY_VERSION = "v10-heartbeat"
 SHOTS = {}
 SHOT_LOCK = threading.Lock()
 SIG_ROOMS = {}
@@ -846,10 +846,10 @@ class Handler(BaseHTTPRequestHandler):
                 if role == "sub":
                     pub = peers.get("pub")
                     if pub is None:
-                        # 控制端发了指令但被控端没上线：明确回执，别让前端以为发出去了
-                        print("CTL-NOPUB", room, flush=True)
-                        send_to(self, {"t": "err",
-                                       "s": "主播端没连上控制通道（那台要装 v5.7 并开无障碍）"})
+                        # 控制端发了指令但被控端没上线：明确回执（心跳不提示，免得刷屏）
+                        if msg.get("t") != "ping":
+                            send_to(self, {"t": "err",
+                                           "s": "主播端没在线（确认那台 App 在跑、无障碍已开）"})
                     else:
                         send_to(pub, msg)
                 elif to is not None:
