@@ -251,6 +251,13 @@ class Room(object):
 ROOMS = {}
 ROOMS_LOCK = threading.Lock()
 
+# ── 邀请码 / 设备归属 ──
+# CODES:  邀请码 -> 首次注册时间（观看端生成后注册，主播端填它才能进）
+# DEVS:   邀请码 -> {设备ID: {"name": 设备名, "t": 最后绑定时间}}
+CODES = {}
+DEVS = {}
+DEV_LOCK = threading.Lock()
+
 
 def get_room(name):
     with ROOMS_LOCK:
@@ -547,7 +554,7 @@ if(bootRoom){openRoom(decodeURIComponent(bootRoom).toUpperCase())}else{load();se
 
 # ---------------- WebRTC 信令房间 ----------------
 # 只转发 JSON，不碰媒体流：主播和观众自己用 STUN 打洞直连。
-RELAY_VERSION = "v10-heartbeat"
+RELAY_VERSION = "v11-codes"
 SHOTS = {}
 SHOT_LOCK = threading.Lock()
 SIG_ROOMS = {}
@@ -587,6 +594,45 @@ class Handler(BaseHTTPRequestHandler):
 
         if path in ("/", "/index.html", "/watch"):
             self.send_body(200, SHELL)
+            return
+
+        if path == "/code/check":
+            import json
+            c = (q1("code") or "").strip().upper()
+            okfmt = len(c) == 6 and c.isalnum()
+            with DEV_LOCK:
+                known = c in CODES
+            self.send_body(200, json.dumps({"ok": True, "valid": okfmt, "known": known},
+                                           ensure_ascii=False), "application/json; charset=utf-8")
+            return
+
+        if path == "/devices":
+            import json
+            code = (q1("code") or "").strip().upper()
+            devs = []
+            if len(code) == 6 and code.isalnum():
+                with DEV_LOCK:
+                    names = dict(DEVS.get(code, {}))
+                with ROOMS_LOCK:
+                    items = list(ROOMS.items())
+                for name, r in items:
+                    if not name.startswith(code + "-"):
+                        continue
+                    did = name[len(code) + 1:]
+                    info = r.info()
+                    devs.append({"id": did, "name": names.get(did, {}).get("name", did),
+                                 "room": name, "online": bool(info.get("live")),
+                                 "viewers": info.get("viewers", 0), "frames": info.get("frames", 0),
+                                 "src": info.get("src", "screen"), "title": info.get("title", "")})
+                have = set(d["id"] for d in devs)
+                for did, v in names.items():
+                    if did not in have:
+                        devs.append({"id": did, "name": v.get("name", did), "room": code + "-" + did,
+                                     "online": False, "viewers": 0, "frames": 0,
+                                     "src": "", "title": ""})
+            devs.sort(key=lambda d: (0 if d["online"] else 1, d["name"]))
+            self.send_body(200, json.dumps({"ok": True, "code": code, "devs": devs},
+                                           ensure_ascii=False), "application/json; charset=utf-8")
             return
 
         if path == "/rooms":
@@ -1105,6 +1151,39 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         u = urlparse(self.path)
         path = u.path
+        if path in ("/code/new", "/code/bind", "/code/unbind"):
+            import json
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = 0
+            raw = self.rfile.read(n) if 0 < n < 65536 else b""
+            try:
+                obj = json.loads(raw.decode("utf-8", "ignore") or "{}")
+            except ValueError:
+                obj = {}
+            code = str(obj.get("code") or "").strip().upper()
+            if not (len(code) == 6 and code.isalnum()):
+                self.send_body(400, json.dumps({"ok": False, "s": "邀请码要 6 位字母或数字"},
+                                               ensure_ascii=False), "application/json; charset=utf-8")
+                return
+            with DEV_LOCK:
+                if path == "/code/new":
+                    if code not in CODES:
+                        CODES[code] = time.time()
+                    msg = {"ok": True, "code": code}
+                else:
+                    did = (str(obj.get("id") or "").strip().upper() or "D1")[:12]
+                    m = DEVS.setdefault(code, {})
+                    if path == "/code/bind":
+                        m[did] = {"name": str(obj.get("name") or did)[:20], "t": time.time()}
+                        msg = {"ok": True, "code": code, "id": did}
+                    else:
+                        m.pop(did, None)
+                        msg = {"ok": True, "code": code, "id": did}
+            self.send_body(200, json.dumps(msg, ensure_ascii=False), "application/json; charset=utf-8")
+            return
+
         if path.startswith("/danmaku/"):
             self.post_danmaku(u, path)
             return
