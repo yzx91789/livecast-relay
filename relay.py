@@ -554,7 +554,7 @@ if(bootRoom){openRoom(decodeURIComponent(bootRoom).toUpperCase())}else{load();se
 
 # ---------------- WebRTC 信令房间 ----------------
 # 只转发 JSON，不碰媒体流：主播和观众自己用 STUN 打洞直连。
-RELAY_VERSION = "v11-codes"
+RELAY_VERSION = "v12-bind-room"
 SHOTS = {}
 SHOT_LOCK = threading.Lock()
 SIG_ROOMS = {}
@@ -614,22 +614,32 @@ class Handler(BaseHTTPRequestHandler):
                 with DEV_LOCK:
                     names = dict(DEVS.get(code, {}))
                 with ROOMS_LOCK:
-                    items = list(ROOMS.items())
-                for name, r in items:
-                    if not name.startswith(code + "-"):
+                    items = dict(ROOMS)
+                used = set()
+                # 先按绑定表里登记的真实房间名查（不管房间叫什么都能对上）
+                for did, v in sorted(names.items()):
+                    rn = (v.get("room") or "").strip().upper()
+                    if not rn:
+                        rn = code + "-" + did
+                    used.add(rn)
+                    r = items.get(rn)
+                    info = r.info() if r is not None else None
+                    devs.append({"id": did, "name": v.get("name", did), "room": rn,
+                                 "online": bool(info and info.get("live")),
+                                 "viewers": (info or {}).get("viewers", 0),
+                                 "frames": (info or {}).get("frames", 0),
+                                 "src": (info or {}).get("src", ""),
+                                 "title": (info or {}).get("title", "")})
+                # 再补上没登记过、但房间名符合 CODE-xxx 的（主播端刚开播还没上报）
+                for rn, r in items.items():
+                    if not rn.startswith(code + "-") or rn in used:
                         continue
-                    did = name[len(code) + 1:]
                     info = r.info()
-                    devs.append({"id": did, "name": names.get(did, {}).get("name", did),
-                                 "room": name, "online": bool(info.get("live")),
+                    the_id = rn[len(code) + 1:]
+                    devs.append({"id": the_id, "name": names.get(the_id, {}).get("name", the_id),
+                                 "room": rn, "online": bool(info.get("live")),
                                  "viewers": info.get("viewers", 0), "frames": info.get("frames", 0),
                                  "src": info.get("src", "screen"), "title": info.get("title", "")})
-                have = set(d["id"] for d in devs)
-                for did, v in names.items():
-                    if did not in have:
-                        devs.append({"id": did, "name": v.get("name", did), "room": code + "-" + did,
-                                     "online": False, "viewers": 0, "frames": 0,
-                                     "src": "", "title": ""})
             devs.sort(key=lambda d: (0 if d["online"] else 1, d["name"]))
             self.send_body(200, json.dumps({"ok": True, "code": code, "devs": devs},
                                            ensure_ascii=False), "application/json; charset=utf-8")
@@ -1176,7 +1186,9 @@ class Handler(BaseHTTPRequestHandler):
                     did = (str(obj.get("id") or "").strip().upper() or "D1")[:12]
                     m = DEVS.setdefault(code, {})
                     if path == "/code/bind":
-                        m[did] = {"name": str(obj.get("name") or did)[:20], "t": time.time()}
+                        m[did] = {"name": str(obj.get("name") or did)[:20],
+                                  "room": str(obj.get("room") or "").strip().upper()[:40],
+                                  "t": time.time()}
                         msg = {"ok": True, "code": code, "id": did}
                     else:
                         m.pop(did, None)
