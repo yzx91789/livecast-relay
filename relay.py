@@ -657,6 +657,16 @@ class Handler(BaseHTTPRequestHandler):
                                            ensure_ascii=False), "application/json; charset=utf-8")
             return
 
+        if path == "/room/del":
+            name = (q1("name") or "").strip().upper()
+            gone = False
+            if name:
+                with ROOMS_LOCK:
+                    gone = ROOMS.pop(name, None) is not None
+            self.send_body(200, json.dumps({"ok": gone, "room": name}),
+                           "application/json; charset=utf-8")
+            return
+
         if path == "/rooms":
             data = list_rooms(q1("q"))
             import json
