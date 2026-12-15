@@ -547,7 +547,9 @@ if(bootRoom){openRoom(decodeURIComponent(bootRoom).toUpperCase())}else{load();se
 
 # ---------------- WebRTC 信令房间 ----------------
 # 只转发 JSON，不碰媒体流：主播和观众自己用 STUN 打洞直连。
-RELAY_VERSION = "v7-look-fix"
+RELAY_VERSION = "v8-remote-control"
+SHOTS = {}
+SHOT_LOCK = threading.Lock()
 SIG_ROOMS = {}
 SIG_LOCK = threading.Lock()
 
@@ -627,6 +629,26 @@ class Handler(BaseHTTPRequestHandler):
             self.send_body(200, json.dumps({"room": name, "pub": pub, "subs": subs}),
                            "application/json; charset=utf-8",
                            {"Cache-Control": "no-store"})
+            return
+
+        if path.startswith("/ws/ctl/"):
+            # 远程控制：dev = 被控端（观看端），ctl = 控制端（主播端）
+            rr = (q1("role") or "dev").lower()
+            self.sig_peer(unquote(path[8:]).strip().upper(),
+                          "pub" if rr == "dev" else "sub", q1("id") or "0")
+            return
+
+        if path.startswith("/shot/"):
+            name = unquote(path[6:]).strip().upper()
+            with SHOT_LOCK:
+                it = SHOTS.get(name)
+            if not it:
+                self.send_body(204, b"", "image/jpeg")
+                return
+            body, w, h, ts = it
+            self.send_body(200, body, "image/jpeg",
+                           {"Cache-Control": "no-store, no-cache",
+                            "X-W": str(w), "X-H": str(h), "X-TS": str(int(ts))})
             return
 
         if path.startswith("/ws/sign/"):
@@ -1079,6 +1101,26 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/danmaku/"):
             self.post_danmaku(u, path)
             return
+        if path.startswith("/shot/"):
+            name = unquote(path[6:]).strip().upper()
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 6 * 1024 * 1024:
+                self.send_body(413, "bad size")
+                return
+            data = self.rfile.read(length)
+            try:
+                w = int(self.headers.get("X-W") or 0)
+                h = int(self.headers.get("X-H") or 0)
+            except ValueError:
+                w = h = 0
+            with SHOT_LOCK:
+                SHOTS[name] = (data, w, h, time.time())
+            self.send_body(200, b"ok", "text/plain")
+            return
+
         if path.startswith("/ingest/"):
             self.ingest(u, path)
             return
